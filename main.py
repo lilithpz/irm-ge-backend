@@ -1,5 +1,6 @@
 """
 Assistant IRM GE — Backend FastAPI + ChromaDB + Groq
+Support gros fichiers PDF jusqu'a 500MB
 """
 import os, uuid, logging
 from pathlib import Path
@@ -9,7 +10,7 @@ from collections import Counter
 import fitz
 import chromadb
 from chromadb.utils import embedding_functions
-from fastapi import FastAPI, UploadFile, File, HTTPException
+from fastapi import FastAPI, UploadFile, File, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 import httpx, uvicorn
@@ -26,7 +27,7 @@ TOP_K = 6
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 GROQ_MODEL = "llama-3.3-70b-versatile"
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
-PORT = int(os.getenv("PORT", 8000))
+PORT = int(os.getenv("PORT", 8080))
 
 chroma_client = chromadb.PersistentClient(path=str(CHROMA_DIR))
 embed_fn = embedding_functions.SentenceTransformerEmbeddingFunction(model_name="all-MiniLM-L6-v2")
@@ -35,7 +36,13 @@ collection = chroma_client.get_or_create_collection(
 )
 
 app = FastAPI(title="Assistant IRM GE", version="1.0.0")
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 def extract_pdf_text(path):
     doc = fitz.open(str(path))
@@ -64,7 +71,11 @@ def index_pdf(path, filename):
     if existing["ids"]: collection.delete(ids=existing["ids"])
     for i in range(0, len(all_chunks), 100):
         batch = all_chunks[i:i+100]
-        collection.add(ids=[c["id"] for c in batch], documents=[c["text"] for c in batch], metadatas=[c["metadata"] for c in batch])
+        collection.add(
+            ids=[c["id"] for c in batch],
+            documents=[c["text"] for c in batch],
+            metadatas=[c["metadata"] for c in batch]
+        )
     logger.info(f"Indexed {len(all_chunks)} chunks from {filename}")
     return len(all_chunks)
 
@@ -78,7 +89,7 @@ def retrieve_context(query, tesla=""):
     if not results["documents"] or not results["documents"][0]: return "", []
     parts, sources = [], []
     for doc, meta, dist in zip(results["documents"][0], results["metadatas"][0], results["distances"][0]):
-        parts.append(f"[{meta['source']} p.{meta['page']} - pertinence {round((1-dist)*100,1)}%]\n{doc}")
+        parts.append(f"[{meta['source']} p.{meta['page']} - {round((1-dist)*100,1)}%]\n{doc}")
         sources.append(meta["source"])
     return "\n\n---\n\n".join(parts), list(set(sources))
 
@@ -106,7 +117,7 @@ REGLES :
 3. {doc_rule}
 4. Ne fabrique jamais une valeur incertaine.
 5. Adapte TOUJOURS au champ {tesla}.
-6. Analyse params -> 1)Sequence identifiee 2)Problemes 3)Corrections chiffrees 4)Ce qui est correct
+6. Analyse params -> 1)Sequence 2)Problemes 3)Corrections chiffrees 4)Ce qui est correct
 {ctx_block}
 Reponds en francais. Direct, structure, precis."""
 
@@ -117,14 +128,31 @@ def root(): return {"status": "online", "chunks": collection.count()}
 def health(): return {"status": "ok", "chunks": collection.count()}
 
 @app.post("/upload")
-async def upload_pdf(file: UploadFile = File(...)):
+async def upload_pdf(request: Request, file: UploadFile = File(...)):
     if not file.filename.lower().endswith(".pdf"):
         raise HTTPException(400, "Seuls les PDF sont acceptes.")
+    
+    # Lecture par chunks pour supporter les gros fichiers
     path = UPLOAD_DIR / file.filename
-    path.write_bytes(await file.read())
-    try: n = index_pdf(path, file.filename)
-    except Exception as e: raise HTTPException(500, f"Erreur: {e}")
-    return {"status": "ok", "filename": file.filename, "chunks": n, "total": collection.count()}
+    total_size = 0
+    max_size = 500 * 1024 * 1024  # 500MB
+    
+    with open(path, 'wb') as f:
+        while chunk := await file.read(1024 * 1024):  # Lit 1MB à la fois
+            total_size += len(chunk)
+            if total_size > max_size:
+                path.unlink(missing_ok=True)
+                raise HTTPException(413, "Fichier trop grand (max 500MB).")
+            f.write(chunk)
+    
+    logger.info(f"Received {file.filename} ({total_size / 1024 / 1024:.1f}MB)")
+    
+    try:
+        n = index_pdf(path, file.filename)
+    except Exception as e:
+        raise HTTPException(500, f"Erreur extraction: {e}")
+    
+    return {"status": "ok", "filename": file.filename, "chunks": n, "total": collection.count(), "size_mb": round(total_size/1024/1024, 1)}
 
 @app.get("/documents")
 def list_documents():
@@ -153,7 +181,7 @@ async def chat(req: ChatRequest):
     messages = [{"role": "system", "content": system}]
     for m in req.history[-10:]: messages.append({"role": m["role"], "content": m["content"]})
     messages.append({"role": "user", "content": req.message})
-    async with httpx.AsyncClient(timeout=30) as client:
+    async with httpx.AsyncClient(timeout=60) as client:
         res = await client.post(GROQ_URL,
             headers={"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"},
             json={"model": GROQ_MODEL, "messages": messages, "max_tokens": 1500, "temperature": 0.2})
